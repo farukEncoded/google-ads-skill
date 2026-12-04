@@ -1,7 +1,7 @@
 [project]
 name = "google-ads-skill"
-version = "1.1.0"
-description = "Run Google Ads from your coding agent: account audits, search-term cleanup, Keyword Planner research, ad copy checks and dry-run-first changes, with Search Console and GA4 checks."
+version = "1.2.0"
+description = "Run Google Ads from your coding agent, step by step: set up, track and optimise campaigns with dry-run-first changes, spend caps enforced in code, rollback snapshots, account audits, search-term cleanup, Keyword Planner research and ad copy checks."
 requires-python = ">=3.11"
 dependencies = []
 license = "MIT"

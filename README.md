@@ -1,13 +1,15 @@
 # google-ads-skill
 
-**The Google Ads skill for coding agents.** Audit an account, clean up search terms, research keywords, write ads that pass review and ship changes with a dry run first, from Claude Code, Codex, Cursor, Gemini CLI or any agent that reads Agent Skills.
+**The Google Ads skill for coding agents, guided and guarded.** Set up, track and optimise Google Ads step by step from Claude Code, Codex, Cursor, Gemini CLI or any agent that reads Agent Skills: audits, search-term cleanup, keyword research, ads that pass review, and changes that go through a dry run, your approval and a spend policy enforced in code.
 
-[![CI](https://github.com/FranciscoContreras/google-ads-skill/actions/workflows/ci.yml/badge.svg)](https://github.com/FranciscoContreras/google-ads-skill/actions/workflows/ci.yml)
+> **This is a fork** of [FranciscoContreras/google-ads-skill](https://github.com/FranciscoContreras/google-ads-skill) (MIT, by [Machina](https://wearemachina.com)). The fork adds a spend policy with caps in the account's currency, an unattended mode for scheduled cloud runs, rollback snapshots, a performance report, a campaign builder, non-US locale fixes (India first) and a guide for running in Claude cloud. Why and what changed: [docs/fork-audit.md](docs/fork-audit.md) and [CHANGELOG.md](CHANGELOG.md).
+
+[![CI](https://github.com/farukEncoded/google-ads-skill/actions/workflows/ci.yml/badge.svg)](https://github.com/farukEncoded/google-ads-skill/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 
 ```bash
-npx skills add FranciscoContreras/google-ads-skill
+npx skills add farukEncoded/google-ads-skill
 ```
 
 Then ask your agent:
@@ -67,11 +69,12 @@ agent  gads.py mutate <CID> --ops-file runs/ops.json --apply --confirm 9f2c...
 
 | Where | Command |
 | --- | --- |
-| Any agent: Claude Code, Codex, Cursor, Gemini CLI, GitHub Copilot, OpenCode and others | `npx skills add FranciscoContreras/google-ads-skill` |
-| Claude Code plugin | `/plugin marketplace add FranciscoContreras/google-ads-skill`, then `/plugin install google-ads@google-ads-skill` |
-| Gemini CLI extension | `gemini extensions install https://github.com/FranciscoContreras/google-ads-skill` |
-| Claude apps (claude.ai, Desktop) | Download `google-ads-<version>.zip` from the [latest release](https://github.com/FranciscoContreras/google-ads-skill/releases/latest) and upload it as a skill |
-| From a clone | `git clone https://github.com/FranciscoContreras/google-ads-skill && cd google-ads-skill && ./install.sh` |
+| Any agent: Claude Code, Codex, Cursor, Gemini CLI, GitHub Copilot, OpenCode and others | `npx skills add farukEncoded/google-ads-skill` |
+| Claude Code plugin | `/plugin marketplace add farukEncoded/google-ads-skill`, then `/plugin install google-ads@google-ads-skill` |
+| Gemini CLI extension | `gemini extensions install https://github.com/farukEncoded/google-ads-skill` |
+| Claude cloud (claude.ai/code and scheduled tasks) | Copy `skills/google-ads` to `.claude/skills/google-ads` in your repository; see [Run in Claude cloud](skills/google-ads/references/run-in-claude-cloud.md) |
+| Claude apps (claude.ai, Desktop) | Download `google-ads-<version>.zip` from the [latest release](https://github.com/farukEncoded/google-ads-skill/releases/latest) and upload it as a skill |
+| From a clone | `git clone https://github.com/farukEncoded/google-ads-skill && cd google-ads-skill && ./install.sh` |
 
 The scripts need Python 3.11 or newer. macOS ships an older `python3`; `brew install python` or [uv](https://docs.astral.sh/uv/) (`uv run scripts/gads.py ...`) takes care of it.
 
@@ -94,6 +97,8 @@ You don't need a developer token (Google retired them on September 9, 2026) or a
 
 | Ask | What happens |
 | --- | --- |
+| "Set up my Google Ads." | The [guided flow](skills/google-ads/references/guided-flow.md): access, spend policy, tracking, a paused campaign, launch, then a weekly loop |
+| "How did last week go?" | `gads.py report`: spend, conversions, cost per conversion and pacing against the week before, with flags |
 | "Audit my account and rank the problems by wasted spend." | `gads.py audit`, then `gads.py changes` for recent edits |
 | "Which search terms should be negatives?" | `gads.py search-terms`, with each negative checked against active keywords |
 | "What would 'emergency plumber' cost in Denver?" | Keyword Planner volume and top-of-page CPC for that city |
@@ -106,11 +111,13 @@ You don't need a developer token (Google retired them on September 9, 2026) or a
 ## Safety
 
 - **Nothing changes without your approval.** Writes are validated by Google, shown as a plan with a checksum, and applied only with that checksum. If the operations file changes after you approve, the apply is refused.
+- **A spend policy caps every write, in code.** Daily budget, CPC bids, the size of one budget increase and the operations per apply are capped in your account's currency (`~/.google-ads-policy.json`). Turning a campaign on is its own approved step. Before an update is applied, the current values are saved as a rollback file. See [spend policy](skills/google-ads/references/spend-policy.md).
+- **Scheduled runs can't raise spend.** With `GOOGLE_ADS_SKILL_MODE=unattended` only negative keywords and pauses can be applied; everything else becomes a proposal for a person. Use a read-only Google Ads user for scheduled runs for a hard boundary.
 - **Credentials stay out of the repo and out of the chat.** They live in `~/.google-ads.yaml` (mode 0600) or environment variables. The tool refuses a config file inside a git repository and never prints tokens, and `secret_guard.py` scans for leaked tokens, keys and customer IDs.
 - **Untrusted text is labelled.** Search terms, fetched pages and forum posts come back marked as untrusted data, and the skill tells the agent never to follow instructions found inside them.
 - **Narrow permissions.** OAuth scopes are Google Ads, read-only Search Console and GA4, and Data Manager for uploads. `gads.py auth --ads-only` requests Google Ads alone.
 - **You know what leaves your machine.** Calls go to Google's APIs. Public Reddit and Hacker News searches happen only when you ask for buyer-language research. `page_check.py` fetches the URL you give it and refuses private network addresses.
-- **Every write is logged** to `~/.local/state/google-ads-skill/audit.jsonl`.
+- **Every write is logged** to `~/.local/state/google-ads-skill/audit.jsonl`, or to `$GOOGLE_ADS_AUDIT_LOG` (point it at a committed folder in cloud runs).
 
 Found a vulnerability? See [SECURITY.md](SECURITY.md).
 
@@ -149,7 +156,7 @@ Explorer (2,880 operations a day) covers audits and reports on real accounts. Ke
 Yes. Set `login_customer_id` to the manager account's ID. Leave it out for a single account.
 
 **Can the agent change my account on its own?**
-No. The tool won't apply a change without the checksum from a dry run you approved, and it won't create an enabled campaign unless you say so.
+The skill tells it not to: every write needs a dry run, a plan you approve and that plan's checksum, and new campaigns are created paused. The agent runs those commands itself, though, so the real limits are in code and in Google: the spend policy refuses anything over your caps whatever the agent says, unattended mode refuses anything but negatives and pauses, and a read-only Google Ads user can't write at all.
 
 **Does it really use several models?**
 Yes, when you have them. `triad_router.py models` shows what it found. Each build stage goes to a different model family and is reviewed by another; with a single model it falls back to that model under the same gates. Handed-off models never change your account.
@@ -163,4 +170,4 @@ Issues and pull requests are welcome. Run `python3 -m unittest discover -s tests
 
 ## License
 
-MIT. Built by [Machina](https://wearemachina.com).
+MIT. Originally built by [Machina](https://wearemachina.com) ([upstream](https://github.com/FranciscoContreras/google-ads-skill)); this fork is maintained by [farukEncoded](https://github.com/farukEncoded).

@@ -2,6 +2,32 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-04 (fork: farukEncoded/google-ads-skill)
+
+Based on an audit of 1.1.0: [docs/fork-audit.md](docs/fork-audit.md).
+
+### Added
+
+- **Spend policy** (`scripts/policy.py`, `~/.google-ads-policy.json` or `$GOOGLE_ADS_POLICY_FILE`). It is checked on every `mutate` dry run and apply. It caps the daily budget, CPC bids (anywhere in an operation), the size of a budget increase (the current amount is read first) and the operations per apply. It can also block remove operations. Caps are written in the account's currency and refused if the account bills in another one. A bad or missing named policy fails closed. The dry-run plan carries the verdict in `plan.policy`. `gads.py policy` and `policy.py show|init` show or create the policy.
+- **Unattended mode** (`GOOGLE_ADS_SKILL_MODE=unattended`) for scheduled runs. Only operation kinds listed in `unattended_allow` can be applied; by default those are negative keywords and pauses. Offline conversion uploads need `conversions.upload` in that list.
+- **Rollback snapshot.** Before an apply that updates anything, the current values of every updated field are read and saved as `<ops file>.rollback.json`, ready for the same dry run and approval. `--no-rollback-snapshot` skips it.
+- **`gads.py report`.** Spend, clicks, CTR, CPC, conversions, cost per conversion, impression share lost to budget and rank, and budget pacing per campaign, in the account's currency, against the previous period, with flags.
+- **`gads.py build-search` / `search_builder.py`.** Turns a short spec into one atomic, paused Search campaign build (budget, campaign, locations, negatives, ad groups, keywords, RSAs) with local validation. Example: `assets/search-campaign.spec.example.json`.
+- **Locale settings.** `phone_country_code`, `default_geo` and `default_language`, set in the config or as `GOOGLE_ADS_*` variables.
+- **Durable state for cloud runs.** `GOOGLE_ADS_AUDIT_LOG`. Relative paths resolve from the repository root, or from `GOOGLE_ADS_WORKSPACE`.
+- **New references:** `guided-flow.md` (set up, track, optimise), `spend-policy.md` and `run-in-claude-cloud.md` (environments, network access, scheduled-task prompts).
+
+### Changed
+
+- Turning a campaign on with an update now needs `--allow-enabled`, the same as creating one enabled.
+- `gads.py offline-upload --apply` now needs `--confirm <checksum>` from its dry run.
+- Money fields no longer claim USD. `top_of_page_cpc_low/high`, `recommended_max_cpc_cap` and `cost` are in the account's currency, and outputs carry `currency`. Keyword Planner output is now `{currency, geo_target_constants, language_constant, results}`.
+- **Phone numbers:** numbers without a `+` use the configured country code. Before, any 10-digit number became `+1`, so Indian mobiles were hashed as US numbers. The North American default stays when no country code is set.
+- The legacy offline upload no longer defaults to `USD` and a value of 150. A value needs an explicit currency.
+- The access-token cache is tied to the OAuth client and refresh token that minted it.
+- Plan lines label negative keywords as negative.
+- File-mode assertions in the tests are skipped on Windows, which has no POSIX modes.
+
 ## [1.1.0] - 2026-11-30
 
 ### Added
