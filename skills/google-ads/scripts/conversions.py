@@ -481,7 +481,19 @@ def _require_accounts(args: argparse.Namespace) -> tuple[str, str, str]:
     return operating, login, action
 
 
+def _apply_locale_from_config(args: argparse.Namespace) -> None:
+    """Pick up phone_country_code from the credential config, so 10-digit numbers get the right country code."""
+    cfg_path = getattr(args, "config", None)
+    if not cfg_path:
+        return
+    try:
+        gads.load_config(Path(cfg_path))
+    except gads.ConfigError:
+        pass  # lint and build work without credentials; GOOGLE_ADS_PHONE_COUNTRY_CODE still applies
+
+
 def _prepared(args: argparse.Namespace) -> dict[str, Any]:
+    _apply_locale_from_config(args)
     rows = load_rows(Path(args.input))
     return prepare_rows(rows, default_consent=getattr(args, "default_consent", None))
 
@@ -540,6 +552,16 @@ def cmd_upload(args: argparse.Namespace) -> int:
         )
         return EXIT_VALIDATION
     send = bool(args.send)
+    if send:
+        try:
+            permitted = gads.policy.unattended_permits("conversions.upload", gads.policy.load_policy())
+        except gads.policy.PolicyError as exc:
+            raise ExitError(EXIT_VALIDATION, str(exc)) from None
+        if not permitted:
+            raise ExitError(
+                EXIT_VALIDATION,
+                "Refusing --send in unattended mode: add conversions.upload to unattended_allow in the policy.",
+            )
     requests = build_requests(
         result["events"],
         operating_account=operating,

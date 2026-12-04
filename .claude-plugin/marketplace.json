@@ -1,17 +1,17 @@
 {
   "name": "google-ads-skill",
   "owner": {
-    "name": "Machina",
-    "url": "https://wearemachina.com"
+    "name": "farukEncoded",
+    "url": "https://github.com/farukEncoded"
   },
   "metadata": {
-    "description": "Run Google Ads from your coding agent: account audits, search-term cleanup, Keyword Planner research, ad copy checks and dry-run-first changes, with Search Console and GA4 checks."
+    "description": "Run Google Ads from your coding agent, step by step: set up, track and optimise campaigns with dry-run-first changes, spend caps enforced in code, rollback snapshots, account audits, search-term cleanup, Keyword Planner research and ad copy checks."
   },
   "plugins": [
     {
       "name": "google-ads",
       "source": "./",
-      "description": "Run Google Ads from your coding agent: account audits, search-term cleanup, Keyword Planner research, ad copy checks and dry-run-first changes, with Search Console and GA4 checks."
+      "description": "Run Google Ads from your coding agent, step by step: set up, track and optimise campaigns with dry-run-first changes, spend caps enforced in code, rollback snapshots, account audits, search-term cleanup, Keyword Planner research and ad copy checks."
     }
   ]
 }

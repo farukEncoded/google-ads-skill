@@ -1,0 +1,42 @@
+{
+  "campaign_name": "Search - Business Loans - Example City",
+  "daily_budget": 1500,
+  "bidding": "MAXIMIZE_CLICKS",
+  "max_cpc": 90,
+  "geo_target_ids": [2356],
+  "default_match": "PHRASE",
+  "negative_keywords": ["jobs", "salary", "free", "course", "internship", "login", "customer care"],
+  "ad_groups": [
+    {
+      "name": "Working Capital Loans",
+      "final_url": "https://www.example.com/working-capital",
+      "keywords": [
+        "[working capital loan for business]",
+        "\"working capital finance\"",
+        "\"msme working capital loan\""
+      ],
+      "headlines": [
+        "Working Capital Loans",
+        "Advice From Ex-Bank Lenders",
+        "Get Your File Bank-Ready",
+        "Know Your Eligibility First",
+        "MSME Working Capital Help",
+        "Cash Credit & OD Limits",
+        "One Call, Several Lenders",
+        "Clear Fees, No Surprises",
+        "Credit Officers on Your Side",
+        "Free Eligibility Check",
+        "Faster Sanction Decisions",
+        "Talk to an Advisor Today"
+      ],
+      "descriptions": [
+        "Former bank credit officers prepare your proposal the way lenders want to read it.",
+        "Check eligibility, fix gaps in your file and approach the right lenders first time.",
+        "Working capital, cash credit and overdraft limits for MSMEs. Book a short call.",
+        "Transparent advisory fees. We tell you upfront what a lender will ask for."
+      ],
+      "path1": "working-capital",
+      "path2": "eligibility"
+    }
+  ]
+}

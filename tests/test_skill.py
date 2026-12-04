@@ -275,7 +275,8 @@ class AuthTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / "sub" / ".google-ads.yaml"
             gads.write_refresh_token(cfg_path, fake_token, "test-client.example", "test-secret.example")
-            self.assertEqual(os.stat(cfg_path).st_mode & 0o777, 0o600)
+            if os.name != "nt":  # Windows has no POSIX file modes; the file is still written and read back
+                self.assertEqual(os.stat(cfg_path).st_mode & 0o777, 0o600)
             cfg = gads.parse_simple_yaml(cfg_path.read_text(encoding="utf-8"))
             self.assertEqual(cfg["refresh_token"], fake_token)
             self.assertEqual(cfg["client_id"], "test-client.example")
@@ -284,7 +285,8 @@ class AuthTests(unittest.TestCase):
             cfg = gads.parse_simple_yaml(cfg_path.read_text(encoding="utf-8"))
             self.assertEqual(cfg["refresh_token"], "replacement-token")
             self.assertEqual(cfg_path.read_text(encoding="utf-8").count("refresh_token:"), 2)  # comment + key
-            self.assertEqual(os.stat(cfg_path).st_mode & 0o777, 0o600)
+            if os.name != "nt":
+                self.assertEqual(os.stat(cfg_path).st_mode & 0o777, 0o600)
 
     def test_config_write_refuses_git_work_tree(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

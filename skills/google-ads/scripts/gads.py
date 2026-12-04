@@ -63,9 +63,23 @@ if sys.version_info < (3, 11):  # noqa: UP036
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
+import policy  # noqa: E402
 import secret_guard  # noqa: E402
 
 HOME = Path.home()
+
+# Locale for normalising phone numbers and defaulting Keyword Planner. Set from the config file
+# (phone_country_code, default_geo, default_language) or the GOOGLE_ADS_* variables of the same name.
+LOCALE: dict[str, str] = {}
+
+
+def apply_locale(cfg: dict[str, str]) -> None:
+    for key in ("phone_country_code", "default_geo", "default_language"):
+        val = os.environ.get(f"GOOGLE_ADS_{key.upper()}", "").strip() or str(cfg.get(key, "")).strip()
+        if val:
+            LOCALE[key] = val
+
+
 DEFAULT_CONFIG_PATH = Path(os.environ.get("GOOGLE_ADS_CONFIGURATION_FILE_PATH", str(HOME / ".google-ads.yaml")))
 ADC_PATH = Path(
     os.environ.get(
@@ -254,19 +268,23 @@ def load_config(config_path: Path = DEFAULT_CONFIG_PATH) -> dict[str, str]:
         env_client = os.environ.get("GOOGLE_ADS_CLIENT_ID", "").strip()
         env_refresh = os.environ.get("GOOGLE_ADS_REFRESH_TOKEN", "").strip()
         if env_client and env_refresh:
-            return {
+            env_cfg = {
                 "login_customer_id": digits(os.environ.get("GOOGLE_ADS_LOGIN_CUSTOMER_ID", "")),
                 "client_id": env_client,
                 "client_secret": os.environ.get("GOOGLE_ADS_CLIENT_SECRET", "").strip(),
                 "refresh_token": env_refresh,
             }
+            apply_locale(env_cfg)
+            return env_cfg
         raise ConfigError(
             f"No credential file found at {config_path}.\n"
             "Run `python3 gads.py onboarding` for the setup steps, then `python3 gads.py auth` to create the file."
         )
 
     # `developer_token` is no longer needed (retired 2026-09-09); a leftover key is ignored.
-    return parse_simple_yaml(config_path.read_text(encoding="utf-8"))
+    file_cfg = parse_simple_yaml(config_path.read_text(encoding="utf-8"))
+    apply_locale(file_cfg)
+    return file_cfg
 
 
 # ---------------------------------------------------------------- rate limiter & backoff
@@ -402,16 +420,27 @@ def oauth_credentials(cfg: dict[str, str]) -> tuple[dict[str, str], str]:
     return adc, "gcloud_adc"
 
 
+def _token_cache_key(creds: dict[str, str]) -> str:
+    """Ties a cached access token to the OAuth client and refresh token that minted it."""
+    material = f"{creds.get('client_id', '')}:{creds.get('refresh_token', '')}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
+
+
 def mint_access_token(cfg: dict[str, str], force: bool = False) -> str:
+    creds, _ = oauth_credentials(cfg)
+    key = _token_cache_key(creds)
     if not force and TOKEN_CACHE.exists():
         try:
             cached = json.loads(TOKEN_CACHE.read_text(encoding="utf-8"))
-            if cached.get("expires_at", 0) > time.time() + 90 and cached.get("access_token"):
+            if (
+                cached.get("key") == key
+                and cached.get("expires_at", 0) > time.time() + 90
+                and cached.get("access_token")
+            ):
                 return str(cached["access_token"])
         except (OSError, json.JSONDecodeError):
             pass
 
-    creds, _ = oauth_credentials(cfg)
     payload = urllib.parse.urlencode(
         {
             "client_id": creds["client_id"],
@@ -436,6 +465,7 @@ def mint_access_token(cfg: dict[str, str], force: bool = False) -> str:
     _write_private_json(
         TOKEN_CACHE,
         {
+            "key": key,
             "access_token": tok["access_token"],
             "expires_at": time.time() + int(tok.get("expires_in", 3600)),
         },
@@ -674,6 +704,9 @@ def redact(text: str, limit: int = 300) -> str:
 def audit_log_path() -> Path:
     if AUDIT_LOG_OVERRIDE:
         return Path(AUDIT_LOG_OVERRIDE).expanduser()
+    env_log = os.environ.get("GOOGLE_ADS_AUDIT_LOG", "").strip()
+    if env_log:  # cloud runs: point this at a folder that gets committed, or the log dies with the session
+        return policy.workspace_path(env_log)
     state_home = os.environ.get("XDG_STATE_HOME", "").strip()
     base = Path(state_home) if state_home else Path.home() / ".local" / "state"
     return base / "google-ads-skill" / "audit.jsonl"
@@ -781,7 +814,8 @@ def describe_operation(op: dict[str, Any]) -> str:
             details.append(f"{ref}={body[ref]}")
     kw = body.get("keyword")
     if isinstance(kw, dict):
-        details.append(f'keyword="{kw.get("text", "")}" match={kw.get("matchType", "")}')
+        neg = "negative " if body.get("negative") is True or resource == "shared_criterion" else ""
+        details.append(f'{neg}keyword="{kw.get("text", "")}" match={kw.get("matchType", "")}')
     for crit in ("geoTargetConstant", "language"):
         if body.get(crit):
             details.append(f"{crit}={body[crit]}")
@@ -796,6 +830,143 @@ def describe_operation(op: dict[str, Any]) -> str:
 def is_enabled_campaign_create(op: dict[str, Any]) -> bool:
     resource, op_type, body = split_operation(op)
     return resource == "campaign" and op_type == "create" and body.get("status", "ENABLED") == "ENABLED"
+
+
+def is_campaign_enable(op: dict[str, Any]) -> bool:
+    """An update that turns a campaign on: its own approved step, like creating one enabled."""
+    return policy.operation_kind(op) == "campaign.update.enable"
+
+
+# ---------------------------------------------------------------- account facts, policy context, rollback
+
+
+def _camel(snake: str) -> str:
+    head, *rest = snake.split("_")
+    return head + "".join(p.title() for p in rest)
+
+
+def _snake(camel: str) -> str:
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", camel).lower()
+
+
+def account_info(cfg: dict[str, str], version: str, customer_id: str) -> dict[str, Any]:
+    """Currency, time zone and name of the account (cached for a day). Missing values come back as None."""
+    try:
+        rows = search_stream(
+            cfg,
+            version,
+            customer_id,
+            "SELECT customer.currency_code, customer.time_zone, customer.descriptive_name FROM customer LIMIT 1",
+            cache_ttl=86400,
+        )
+    except (ApiError, ConfigError) as exc:
+        return {"currency_code": None, "time_zone": None, "name": None, "error": redact(str(exc))}
+    cust = (rows[0].get("customer", {}) if rows and isinstance(rows[0], dict) else {}) or {}
+    return {
+        "currency_code": cust.get("currencyCode"),
+        "time_zone": cust.get("timeZone"),
+        "name": cust.get("descriptiveName"),
+    }
+
+
+def _quote_names(names: list[str]) -> str:
+    safe = [n for n in names if re.fullmatch(r"customers/\d+/[A-Za-z]+/[\d~]+", n)]
+    return ", ".join(f"'{n}'" for n in safe)
+
+
+def fetch_budget_amounts(cfg: dict[str, str], version: str, customer_id: str, names: list[str]) -> dict[str, int]:
+    quoted = _quote_names(names)
+    if not quoted:
+        return {}
+    rows = search_stream(
+        cfg,
+        version,
+        customer_id,
+        "SELECT campaign_budget.resource_name, campaign_budget.amount_micros FROM campaign_budget "
+        f"WHERE campaign_budget.resource_name IN ({quoted})",
+    )
+    out: dict[str, int] = {}
+    for r in rows:
+        b = r.get("campaignBudget", {})
+        if b.get("resourceName") and b.get("amountMicros") is not None:
+            out[str(b["resourceName"])] = int(b["amountMicros"])
+    return out
+
+
+def _dig(node: Any, path: list[str]) -> tuple[bool, Any]:
+    for key in path:
+        if not isinstance(node, dict) or key not in node:
+            return False, None
+        node = node[key]
+    return True, node
+
+
+def _plant(node: dict[str, Any], path: list[str], value: Any) -> None:
+    for key in path[:-1]:
+        node = node.setdefault(key, {})
+    node[path[-1]] = value
+
+
+ROLLBACK_LIMIT = 200
+
+
+def snapshot_for_rollback(
+    cfg: dict[str, str], version: str, customer_id: str, operations: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Read the current values of every field an update touches and build the operations that put them back.
+
+    Creates are undone by removing what was created (listed after the apply); removes cannot be undone.
+    """
+    by_resource: dict[str, dict[str, list[str]]] = defaultdict(dict)
+    for op in operations:
+        resource, op_type, body, wrapper = policy.split_operation(op)
+        if op_type != "update" or not body.get("resourceName"):
+            continue
+        by_resource[resource][str(body["resourceName"])] = policy.update_mask(wrapper, body)
+    total = sum(len(v) for v in by_resource.values())
+    if total > ROLLBACK_LIMIT:
+        raise ConfigError(f"{total} updates: the rollback snapshot reads at most {ROLLBACK_LIMIT}. Split the batch.")
+
+    rollback_ops: list[dict[str, Any]] = []
+    notes: list[str] = []
+    for resource, targets in by_resource.items():
+        paths = sorted({p for mask in targets.values() for p in mask})
+        fields = [f"{resource}.{'.'.join(_snake(seg) for seg in p.split('.'))}" for p in paths]
+        quoted = _quote_names(list(targets))
+        if not quoted:
+            notes.append(f"{resource}: resource names not recognised; no snapshot.")
+            continue
+        rows = search_stream(
+            cfg,
+            version,
+            customer_id,
+            f"SELECT {resource}.resource_name, {', '.join(fields)} FROM {resource} "
+            f"WHERE {resource}.resource_name IN ({quoted})",
+        )
+        camel_res = _camel(resource)
+        found = {str(r.get(camel_res, {}).get("resourceName")): r.get(camel_res, {}) for r in rows}
+        for name, mask in targets.items():
+            current = found.get(name)
+            if current is None:
+                notes.append(f"{name}: not found; no rollback for it.")
+                continue
+            body: dict[str, Any] = {"resourceName": name}
+            kept: list[str] = []
+            for p in mask:
+                ok, val = _dig(current, p.split("."))
+                if ok:
+                    _plant(body, p.split("."), val)
+                    kept.append(p)
+                else:
+                    notes.append(f"{name}: {p} was unset before; rollback cannot restore 'unset'.")
+            if kept:
+                rollback_ops.append({f"{camel_res}Operation": {"update": body, "updateMask": ",".join(kept)}})
+    return {"operations": rollback_ops, "notes": notes}
+
+
+def rollback_path(ops_file: str | Path) -> Path:
+    p = Path(ops_file)
+    return p.with_name(p.name + ".rollback.json")
 
 
 def build_plan(customer_id: str, operations: list[dict[str, Any]], partial_failure: bool = False) -> dict[str, Any]:
@@ -940,11 +1111,42 @@ def run_mutate(
     confirm: str | None = None,
     allow_enabled: bool = False,
     partial_failure: bool = False,
+    snapshot: bool = True,
 ) -> dict[str, Any]:
-    """Propose and confirm. Validate and plan without --apply; commit only with --apply and the plan's checksum."""
+    """Propose and confirm. Validate and plan without --apply; commit only with --apply and the plan's checksum.
+
+    Every plan is also checked against the spend policy (policy.py). An apply is refused while the policy reports a
+    violation, and before an apply the current values of every updated field are saved as rollback operations.
+    """
     plan = build_plan(customer_id, operations, partial_failure)
     checksum = plan["checksum"]
     counts = plan["operations_by_resource"]
+    for idx, op in enumerate(operations):
+        if is_campaign_enable(op):
+            plan["warnings"].append(f"#{idx} turns a campaign on: apply is refused without --allow-enabled.")
+
+    try:
+        pol = policy.load_policy(cfg)
+    except policy.PolicyError as exc:
+        raise ConfigError(str(exc)) from None
+    account_currency: str | None = None
+    if pol.get("account_currency"):
+        account_currency = account_info(cfg, version, customer_id).get("currency_code")
+    current_budgets: dict[str, int] = {}
+    budget_names = policy.needs_current_budgets(operations, pol)
+    if budget_names:
+        try:
+            current_budgets = fetch_budget_amounts(cfg, version, customer_id, budget_names)
+        except (ApiError, ConfigError):
+            current_budgets = {}  # the increase cap then fails closed
+    violations = policy.check(operations, pol, account_currency=account_currency, current_budget_micros=current_budgets)
+    plan["policy"] = {
+        "mode": policy.mode_name(),
+        "source": pol.get("_source"),
+        "account_currency": account_currency or pol.get("account_currency"),
+        "violations": violations,
+        "verdict": "allowed" if not violations else "blocked: apply is refused until the plan or the policy changes",
+    }
 
     def refuse(reason: str, outcome: str) -> ConfigError:
         append_audit(
@@ -978,6 +1180,39 @@ def run_mutate(
                 "Create it PAUSED, or pass --allow-enabled to accept that it serves at once.",
                 "refused_enabled_campaign",
             )
+        if not allow_enabled and any(is_campaign_enable(op) for op in operations):
+            raise refuse(
+                "Refusing to apply: the batch turns a campaign on. That is its own approved step: pass --allow-enabled "
+                "once the user has said yes to the campaign serving.",
+                "refused_enabled_campaign",
+            )
+        if violations:
+            raise refuse(
+                "Refusing to apply: the spend policy blocks this plan ("
+                + "; ".join(v["detail"] for v in violations[:5])
+                + (" ..." if len(violations) > 5 else "")
+                + f"). Policy: {pol.get('_source')}. Mode: {policy.mode_name()}.",
+                "refused_policy",
+            )
+
+    rollback: dict[str, Any] | None = None
+    if apply and snapshot and any(policy.split_operation(op)[1] == "update" for op in operations):
+        try:
+            rollback = snapshot_for_rollback(cfg, version, customer_id, operations)
+        except (ApiError, ConfigError) as exc:
+            raise refuse(
+                f"Refusing to apply: could not save the rollback snapshot ({redact(str(exc))}). "
+                "Fix the error, or pass --no-rollback-snapshot to apply without one.",
+                "refused_no_snapshot",
+            ) from None
+        if ops_file and ops_file != "-":
+            try:
+                rollback_path(ops_file).write_text(json.dumps(rollback["operations"], indent=2), encoding="utf-8")
+                rollback["file"] = str(rollback_path(ops_file))
+            except OSError as exc:
+                raise refuse(
+                    f"Refusing to apply: could not write the rollback file: {exc}", "refused_no_snapshot"
+                ) from None
 
     try:
         result = atomic_mutate(cfg, version, customer_id, operations, apply=apply, partial_failure=partial_failure)
@@ -1027,6 +1262,15 @@ def run_mutate(
         out["response"] = result.get("response", {})
         if outcome == "applied_with_partial_failure":
             out["warning"] = "partialFailureError present in the response: some operations failed."
+        if rollback is not None:
+            out["rollback"] = {
+                "file": rollback.get("file"),
+                "operations": len(rollback["operations"]) if rollback.get("file") else rollback["operations"],
+                "notes": rollback["notes"],
+                "how": "To undo the updates: gads.py mutate <CID> --ops-file <rollback file>, then approve as usual.",
+            }
+        if created:
+            out["undo_creates"] = "Created resources are undone by remove operations on: " + ", ".join(created[:20])
     else:
         out["next"] = f"Review the plan, then re-run with --apply --confirm {checksum}"
         if ops_file and ops_file != "-":
@@ -1097,9 +1341,9 @@ def keyword_planner_metrics(
                 "avg_monthly_searches": vol,
                 "competition": m.get("competition", "UNSPECIFIED"),
                 "competition_index": int(m.get("competitionIndex", 0) or 0),
-                "top_of_page_cpc_low_usd": round(low_cpc, 2),
-                "top_of_page_cpc_high_usd": round(high_cpc, 2),
-                "recommended_max_cpc_cap_usd": round(max(high_cpc * 1.15, low_cpc * 1.5), 2) if high_cpc else None,
+                "top_of_page_cpc_low": round(low_cpc, 2),
+                "top_of_page_cpc_high": round(high_cpc, 2),
+                "recommended_max_cpc_cap": round(max(high_cpc * 1.15, low_cpc * 1.5), 2) if high_cpc else None,
             }
         )
     out.sort(key=lambda r: r["avg_monthly_searches"], reverse=True)
@@ -1146,8 +1390,8 @@ def keyword_planner_ideas(
                 "keyword": item.get("text"),
                 "avg_monthly_searches": vol,
                 "competition": m.get("competition", "UNSPECIFIED"),
-                "top_of_page_cpc_low_usd": round(low_cpc, 2),
-                "top_of_page_cpc_high_usd": round(high_cpc, 2),
+                "top_of_page_cpc_low": round(low_cpc, 2),
+                "top_of_page_cpc_high": round(high_cpc, 2),
             }
         )
     ideas.sort(key=lambda r: r["avg_monthly_searches"], reverse=True)
@@ -1805,11 +2049,24 @@ def normalize_email_for_ec(email: str) -> str:
     return f"{local}@{domain}"
 
 
-def normalize_phone_e164(phone: str) -> str:
+def normalize_phone_e164(phone: str, country_code: str | None = None) -> str:
+    """E.164 for hashing. Numbers without a + use `country_code`, else phone_country_code from the config or
+    GOOGLE_ADS_PHONE_COUNTRY_CODE, else the North American plan (+1). An Indian account sets 91, so 98xxxxxxxx
+    becomes +9198xxxxxxxx rather than a US number. Store numbers in E.164 at capture when you can."""
     raw = phone.strip()
     d = digits(raw)
     if raw.startswith("+") and len(d) >= 8:
         return f"+{d}"
+    if raw.startswith("00") and len(d) >= 10:
+        return f"+{d[2:]}"
+    cc = digits(country_code if country_code is not None else LOCALE.get("phone_country_code", ""))
+    if cc and cc != "1":
+        if len(d) > 10 and d.startswith(cc) and len(d) - len(cc) >= 8:
+            return f"+{d}"
+        national = d.lstrip("0")  # trunk prefix, e.g. 09818... in India
+        if 8 <= len(national) <= 11:
+            return f"+{cc}{national}"
+        return ""
     if len(d) == 10:
         return f"+1{d}"
     if len(d) == 11 and d.startswith("1"):
@@ -1842,9 +2099,12 @@ def upload_offline_conversions(
         conv: dict[str, Any] = {
             "conversionAction": f"customers/{cid}/conversionActions/{action_id}",
             "conversionDateTime": row["conversion_date_time"],  # Format: "YYYY-MM-DD HH:MM:SS-08:00"
-            "conversionValue": float(row.get("value", 150.0)),
-            "currencyCode": row.get("currency", "USD"),
         }
+        if row.get("value") is not None:
+            if not row.get("currency"):
+                raise ConfigError("An offline conversion with a `value` also needs `currency` (ISO 4217, e.g. INR).")
+            conv["conversionValue"] = float(row["value"])
+            conv["currencyCode"] = str(row["currency"]).upper()
         if row.get("order_id"):
             conv["orderId"] = str(row["order_id"])
         for click_key in ("gclid", "gbraid", "wbraid"):
@@ -2245,14 +2505,19 @@ def cmd_search_terms(args: argparse.Namespace) -> int:
                 "match_type": r.get("segments", {}).get("searchTermMatchType"),
                 "impressions": int(m.get("impressions", 0)),
                 "clicks": int(m.get("clicks", 0)),
-                "cost_usd": round(int(m.get("costMicros", 0)) / 1_000_000, 2),
+                "cost": round(int(m.get("costMicros", 0)) / 1_000_000, 2),
                 "conversions": float(m.get("conversions", 0.0)),
                 "waste_flags": flags,
             }
         )
     print(
         json.dumps(
-            {"untrusted": True, "notice": UNTRUSTED_NOTICE, "search_terms": enriched},
+            {
+                "untrusted": True,
+                "notice": UNTRUSTED_NOTICE,
+                "currency": account_info(cfg, ver, args.customer_id).get("currency_code"),
+                "search_terms": enriched,
+            },
             indent=2,
         )
     )
@@ -2299,6 +2564,149 @@ def cmd_changes(args: argparse.Namespace) -> int:
     return 0
 
 
+REPORT_QUERY = """
+    SELECT campaign.id, campaign.name, campaign.status, campaign.advertising_channel_type,
+           campaign.bidding_strategy_type, campaign_budget.amount_micros,
+           metrics.cost_micros, metrics.impressions, metrics.clicks, metrics.conversions,
+           metrics.conversions_value, metrics.search_impression_share,
+           metrics.search_budget_lost_impression_share, metrics.search_rank_lost_impression_share
+    FROM campaign
+    WHERE segments.date >= '{start}' AND segments.date <= '{end}'
+      AND campaign.status != 'REMOVED'
+    """
+
+
+def _num(m: dict[str, Any], key: str, cast: Any = float) -> Any:
+    try:
+        return cast(m.get(key, 0) or 0)
+    except (TypeError, ValueError):
+        return cast(0)
+
+
+def _period_rows(rows: list[dict[str, Any]], days: int) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        c, m, b = r.get("campaign", {}), r.get("metrics", {}), r.get("campaignBudget", {})
+        cost = _num(m, "costMicros", int) / 1_000_000
+        clicks = _num(m, "clicks", int)
+        impressions = _num(m, "impressions", int)
+        conv = _num(m, "conversions")
+        budget = _num(b, "amountMicros", int) / 1_000_000
+        out[str(c.get("id"))] = {
+            "campaign": c.get("name"),
+            "status": c.get("status"),
+            "channel": c.get("advertisingChannelType"),
+            "bidding": c.get("biddingStrategyType"),
+            "cost": round(cost, 2),
+            "impressions": impressions,
+            "clicks": clicks,
+            "conversions": round(conv, 2),
+            "conversion_value": round(_num(m, "conversionsValue"), 2),
+            "ctr_pct": round(clicks / impressions * 100, 2) if impressions else None,
+            "avg_cpc": round(cost / clicks, 2) if clicks else None,
+            "cost_per_conversion": round(cost / conv, 2) if conv else None,
+            "conversion_rate_pct": round(conv / clicks * 100, 2) if clicks else None,
+            "daily_budget": round(budget, 2) if budget else None,
+            "avg_daily_cost": round(cost / days, 2),
+            "budget_used_pct": round(cost / days / budget * 100, 1) if budget else None,
+            "search_impression_share": m.get("searchImpressionShare"),
+            "lost_is_budget": m.get("searchBudgetLostImpressionShare"),
+            "lost_is_rank": m.get("searchRankLostImpressionShare"),
+        }
+    return out
+
+
+def _report_flags(cur: dict[str, Any], prev: dict[str, Any] | None) -> list[str]:
+    flags: list[str] = []
+    if cur["status"] == "ENABLED" and cur["cost"] > 0 and not cur["conversions"]:
+        flags.append("spend with zero conversions: check tracking (page_check.py) and search terms")
+    if float(cur.get("lost_is_budget") or 0) >= 0.2:
+        flags.append("losing 20%+ of impressions to budget: raise budget or narrow keywords/locations")
+    if float(cur.get("lost_is_rank") or 0) >= 0.4:
+        flags.append("losing 40%+ of impressions to rank: ad relevance, landing page or bids")
+    if cur["status"] == "ENABLED" and cur.get("budget_used_pct") is not None and cur["budget_used_pct"] < 50:
+        flags.append("spending under half the budget: bids, keyword volume or approvals limit delivery")
+    if prev and prev.get("cost_per_conversion") and cur.get("cost_per_conversion"):
+        change = (cur["cost_per_conversion"] - prev["cost_per_conversion"]) / prev["cost_per_conversion"] * 100
+        if change >= 30:
+            flags.append(f"cost per conversion up {change:.0f}% on the previous period")
+    return flags
+
+
+def build_report(cfg: dict[str, str], version: str, customer_id: str, days: int) -> dict[str, Any]:
+    """Spend, results and pacing per campaign over the last `days` full days, against the period before."""
+    if days < 1 or days > 90:
+        raise ConfigError("--days must be between 1 and 90")
+    end = date.today() - timedelta(days=1)
+    start = end - timedelta(days=days - 1)
+    p_end = start - timedelta(days=1)
+    p_start = p_end - timedelta(days=days - 1)
+    info = account_info(cfg, version, customer_id)
+    cur_rows = search_stream(
+        cfg, version, customer_id, REPORT_QUERY.format(start=start.isoformat(), end=end.isoformat())
+    )
+    prev_rows = search_stream(
+        cfg, version, customer_id, REPORT_QUERY.format(start=p_start.isoformat(), end=p_end.isoformat())
+    )
+    cur, prev = _period_rows(cur_rows, days), _period_rows(prev_rows, days)
+    campaigns = []
+    for cid_k, row in sorted(cur.items(), key=lambda kv: -kv[1]["cost"]):
+        row = dict(row)
+        row["flags"] = _report_flags(row, prev.get(cid_k))
+        if cid_k in prev:
+            row["previous"] = {k: prev[cid_k][k] for k in ("cost", "clicks", "conversions", "cost_per_conversion")}
+        campaigns.append(row)
+
+    def total(rows: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        cost = sum(r["cost"] for r in rows.values())
+        clicks = sum(r["clicks"] for r in rows.values())
+        conv = sum(r["conversions"] for r in rows.values())
+        return {
+            "cost": round(cost, 2),
+            "clicks": clicks,
+            "conversions": round(conv, 2),
+            "cost_per_conversion": round(cost / conv, 2) if conv else None,
+            "avg_cpc": round(cost / clicks, 2) if clicks else None,
+        }
+
+    return {
+        "customer_id": pretty_cid(customer_id),
+        "account": info.get("name"),
+        "currency": info.get("currency_code"),
+        "time_zone": info.get("time_zone"),
+        "period": {"start": start.isoformat(), "end": end.isoformat(), "days": days},
+        "previous_period": {"start": p_start.isoformat(), "end": p_end.isoformat()},
+        "totals": total(cur),
+        "previous_totals": total(prev),
+        "campaigns": campaigns,
+        "note": "Dates are full days up to yesterday on this machine's calendar; the account reports in its own "
+        "time zone. Conversions can arrive days after the click, so the last days read low.",
+    }
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    cfg = load_config(Path(args.config))
+    ver = detect_version(cfg)
+    print(json.dumps(build_report(cfg, ver, args.customer_id, args.days), indent=2))
+    return 0
+
+
+def cmd_build_search(args: argparse.Namespace) -> int:
+    import search_builder  # only this command needs it
+
+    return search_builder.main([args.customer_id, "--spec", args.spec, "--out", args.out])
+
+
+def cmd_policy(args: argparse.Namespace) -> int:
+    cfg: dict[str, str] = {}
+    try:
+        cfg = load_config(Path(args.config))
+    except ConfigError:
+        pass  # the policy can be shown before credentials exist
+    print(json.dumps(policy.describe(policy.load_policy(cfg)), indent=2))
+    return 0
+
+
 def cmd_audit(args: argparse.Namespace) -> int:
     cfg = load_config(Path(args.config))
     ver = detect_version(cfg)
@@ -2310,16 +2718,28 @@ def cmd_audit(args: argparse.Namespace) -> int:
 def cmd_keyword_planner(args: argparse.Namespace) -> int:
     cfg = load_config(Path(args.config))
     ver = detect_version(cfg)
-    geos = [g.strip() for g in (args.geo or "2840").split(",") if g.strip()]
+    geo_arg = args.geo or LOCALE.get("default_geo") or "2840"
+    language = args.language or LOCALE.get("default_language") or "1000"
+    geos = [g.strip() for g in geo_arg.split(",") if g.strip()]
     seeds = [k.strip() for k in (args.keywords or "").split(",") if k.strip()]
 
     if args.mode == "metrics":
         if not seeds:
             raise ConfigError("--keywords is required when --mode=metrics")
-        out = keyword_planner_metrics(cfg, ver, args.customer_id, seeds, geos, args.language)
+        out = keyword_planner_metrics(cfg, ver, args.customer_id, seeds, geos, language)
     else:
-        out = keyword_planner_ideas(cfg, ver, args.customer_id, seeds, args.url, geos, args.language, args.limit)
-    print(json.dumps(out, indent=2))
+        out = keyword_planner_ideas(cfg, ver, args.customer_id, seeds, args.url, geos, language, args.limit)
+    print(
+        json.dumps(
+            {
+                "currency": account_info(cfg, ver, args.customer_id).get("currency_code"),
+                "geo_target_constants": geos,
+                "language_constant": language,
+                "results": out,
+            },
+            indent=2,
+        )
+    )
     return 0
 
 
@@ -2340,6 +2760,7 @@ def cmd_mutate(args: argparse.Namespace) -> int:
         confirm=args.confirm,
         allow_enabled=args.allow_enabled,
         partial_failure=args.partial_failure,
+        snapshot=not args.no_rollback_snapshot,
     )
     print(json.dumps(res, indent=2))
     return 0
@@ -2351,6 +2772,25 @@ def cmd_offline_upload(args: argparse.Namespace) -> int:
     leads = json.loads(Path(args.leads_file).read_text(encoding="utf-8"))
     checksum = canonical_checksum(args.customer_id, leads, True)
     counts = {"conversion": {"upload": len(leads)}}
+    if args.apply:
+        reason = None
+        if not args.confirm or not secrets.compare_digest(args.confirm.strip().lower().encode(), checksum.encode()):
+            reason = f"Refusing to upload: pass --confirm {checksum} from the dry run of this exact file."
+        elif not policy.unattended_permits("conversions.upload", policy.load_policy(cfg)):
+            reason = "Refusing to upload in unattended mode: add conversions.upload to unattended_allow in the policy."
+        if reason:
+            append_audit(
+                build_audit_record(
+                    "offline-upload",
+                    args.customer_id,
+                    checksum=checksum,
+                    op_counts=counts,
+                    validate_only=False,
+                    outcome="refused",
+                    error=reason,
+                )
+            )
+            raise ConfigError(reason)
     try:
         res = upload_offline_conversions(cfg, ver, args.customer_id, leads, apply=args.apply)
     except (ApiError, ConfigError) as exc:
@@ -2378,6 +2818,9 @@ def cmd_offline_upload(args: argparse.Namespace) -> int:
             outcome="applied" if args.apply else "validated",
         )
     )
+    res["checksum"] = checksum
+    if not args.apply:
+        res["next"] = f"Review, then re-run with --apply --confirm {checksum}"
     print(json.dumps(res, indent=2))
     return 0
 
@@ -2477,6 +2920,25 @@ def build_parser() -> argparse.ArgumentParser:
     sp_aud.add_argument("--days", type=int, default=30)
     sp_aud.set_defaults(func=cmd_audit)
 
+    sp_rep = sub.add_parser(
+        "report",
+        help="Spend, clicks, conversions, cost per conversion and budget pacing per campaign, with the period before",
+    )
+    sp_rep.add_argument("customer_id")
+    sp_rep.add_argument("--days", type=int, default=7, help="Full days up to yesterday, 1 to 90 (default: 7)")
+    sp_rep.set_defaults(func=cmd_report)
+
+    sp_bs = sub.add_parser(
+        "build-search", help="Turn a short campaign spec into paused Search campaign operations (no API call)"
+    )
+    sp_bs.add_argument("customer_id")
+    sp_bs.add_argument("--spec", required=True, help="Campaign spec JSON; see scripts/search_builder.py")
+    sp_bs.add_argument("--out", required=True, help="Where to write the operations, e.g. runs/build.ops.json")
+    sp_bs.set_defaults(func=cmd_build_search)
+
+    sp_pol = sub.add_parser("policy", help="Show the spend policy in force, the mode and where the policy came from")
+    sp_pol.set_defaults(func=cmd_policy)
+
     sp_kp = sub.add_parser(
         "keyword-planner",
         help="Keyword Planner ideas or historical volume and CPC bounds (needs Basic or Standard access)",
@@ -2485,8 +2947,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp_kp.add_argument("--mode", choices=["ideas", "metrics"], default="metrics")
     sp_kp.add_argument("--keywords", help="Comma-separated seed or target keywords")
     sp_kp.add_argument("--url", help="Optional competitor or landing page URL for idea generation")
-    sp_kp.add_argument("--geo", default="2840", help="Comma-separated geoTargetConstant IDs (default: 2840 = US)")
-    sp_kp.add_argument("--language", default="1000", help="languageConstant ID (default: 1000 = English)")
+    sp_kp.add_argument(
+        "--geo",
+        default=None,
+        help="Comma-separated geoTargetConstant IDs (default: default_geo, else 2840 = US; 2356 = India)",
+    )
+    sp_kp.add_argument(
+        "--language", default=None, help="languageConstant ID (default: default_language, else 1000 = English)"
+    )
     sp_kp.add_argument("--limit", type=int, default=50)
     sp_kp.set_defaults(func=cmd_keyword_planner)
 
@@ -2510,6 +2978,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-enabled", action="store_true", help="Allow creating a campaign that is ENABLED or has no status"
     )
     sp_mut.add_argument("--partial-failure", action="store_true")
+    sp_mut.add_argument(
+        "--no-rollback-snapshot",
+        action="store_true",
+        help="Apply without first saving the current values of updated fields (not recommended)",
+    )
     sp_mut.set_defaults(func=cmd_mutate)
 
     sp_off = sub.add_parser(
@@ -2527,6 +3000,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_off.add_argument("customer_id")
     sp_off.add_argument("--leads-file", required=True, help="JSON array of offline conversion records")
     sp_off.add_argument("--apply", action="store_true", help="Upload live (default is validateOnly dry-run)")
+    sp_off.add_argument("--confirm", help="Checksum printed by the dry run of this exact file (needed with --apply)")
     sp_off.set_defaults(func=cmd_offline_upload)
 
     return p
@@ -2540,7 +3014,7 @@ def main(argv: list[str] | None = None) -> int:
     AUDIT_LOG_OVERRIDE = args.audit_log or None
     try:
         return int(args.func(args))
-    except (ConfigError, ApiError) as exc:
+    except (ConfigError, ApiError, policy.PolicyError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
